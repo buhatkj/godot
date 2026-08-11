@@ -33,7 +33,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "EDITOR_BINARY=bin\godot.windows.editor.%ARCH%.mono.exe"
+set "EDITOR_BINARY=bin\godot.windows.editor.double.%ARCH%.mono.exe"
 
 if not exist "%EDITOR_BINARY%" (
     echo Warning: Expected editor binary was not found at %EDITOR_BINARY%
