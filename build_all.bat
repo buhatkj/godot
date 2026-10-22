@@ -37,4 +37,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
+call "%~dp0\build_double_export_template.bat"
+if errorlevel 1 (
+    echo Error: Double precision no-.NET export template build failed. Stopping.
+    exit /b 1
+)
+
+call "%~dp0\build_double_export_template_debug.bat"
+if errorlevel 1 (
+    echo Error: Double precision no-.NET debug export template build failed. Stopping.
+    exit /b 1
+)
+
 echo All builds completed successfully.
