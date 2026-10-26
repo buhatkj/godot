@@ -136,6 +136,11 @@ constexpr real_t ZOOM_FREELOOK_INDICATOR_DELAY_S = 1.5;
 
 constexpr real_t MIN_Z = 0.01;
 constexpr real_t MAX_Z = 1000000.0;
+#ifdef REAL_T_IS_DOUBLE
+constexpr real_t MAX_CAMERA_Z_FAR = 1000000000.0;
+#else
+constexpr real_t MAX_CAMERA_Z_FAR = MAX_Z;
+#endif
 
 constexpr real_t MIN_FOV = 0.01;
 constexpr real_t MAX_FOV = 179;
@@ -648,7 +653,7 @@ float Node3DEditorViewport::get_znear() const {
 }
 
 float Node3DEditorViewport::get_zfar() const {
-	return CLAMP(spatial_editor->get_zfar(), MIN_Z, MAX_Z);
+	return CLAMP(spatial_editor->get_zfar(), MIN_Z, MAX_CAMERA_Z_FAR);
 }
 
 float Node3DEditorViewport::get_fov() const {
@@ -10878,7 +10883,7 @@ Node3DEditor::Node3DEditor() {
 	settings_vbc->add_margin_child(TTRC("View Z-Near:"), settings_znear);
 
 	settings_zfar = memnew(SpinBox);
-	settings_zfar->set_max(MAX_Z);
+	settings_zfar->set_max(MAX_CAMERA_Z_FAR);
 	settings_zfar->set_min(MIN_Z);
 	settings_zfar->set_step(0.1);
 	settings_zfar->set_accessibility_name(TTRC("View Z-Far:"));
