@@ -39,6 +39,11 @@ set "RUN_DIR=%REPORT_ROOT%\%STAMP%"
 set "REPORT=%REPORT_ROOT%\regression_report_%STAMP%.md"
 set "REPORT_OPTIONS=grass tier: reference"
 if defined GRASS_TIER_ARG set "REPORT_OPTIONS=grass tier: low"
+if /i "%MODE%"=="FULL" (
+	if not defined ACCRETION_TEST_MEMORY_MB set "ACCRETION_TEST_MEMORY_MB=65536"
+	set "ACCRETION_TEST_DRAINAGE_RESOLUTION=4096"
+	call set "REPORT_OPTIONS=%%REPORT_OPTIONS%%; R4096 native memory budget: %%ACCRETION_TEST_MEMORY_MB%% MiB"
+)
 set "STEP=0"
 set "FAILURES=0"
 mkdir "%RUN_DIR%"
@@ -55,14 +60,20 @@ echo Report: "%REPORT%"
 echo ============================================================
 
 echo.
-echo [1/2] Build both precisions and run the complete native unit suite.
+if /i "%MODE%"=="FULL" echo FULL includes R4096 geology in both precisions. This may require tens of GiB of RAM and hours of runtime.
+echo Building both precisions, running native unit tests, and building the double editor.
 call :build "Build both precisions and run native unit tests" "%~dp0build_and_test.bat"
-
-echo.
-echo [2/2] Build the primary double-precision editor.
-call :build "Build double-precision editor" "%~dp0build_double.bat"
-rem Every later step runs this editor, so a failed build would test a stale or missing binary.
-if errorlevel 1 goto :aborted
+if /i "%MODE%"=="FULL" (
+	set "ACCRETION_TEST_DRAINAGE_RESOLUTION="
+	set "ACCRETION_TEST_MEMORY_MB="
+)
+rem The combined build already builds the editor on success. If it failed, still try
+rem a fresh editor build so the remaining regressions can run without using a stale binary.
+if not "%RESULT%"=="0" (
+	echo Retrying the primary double editor build after the failed combined step.
+	call :build "Build double-precision editor after earlier failure" "%~dp0build_double.bat"
+	if errorlevel 1 goto :aborted
+)
 
 if not exist "%GODOT%" (
 	echo Error: Required console editor not found at "%GODOT%".
@@ -116,6 +127,15 @@ call :run "Showcase channel travel rendering" --path "%DEMO%" --script "res://sh
 call :run "Inland basin preview, water and buoyancy" --path "%DEMO%" --script "res://showcase/tests/inland_preview_test.gd"
 call :run "Inland preview budget retry" --path "%DEMO%" --script "res://showcase/tests/inland_preview_test.gd" -- --retry-check
 call :run "Inland preview requested before publication" --path "%DEMO%" --script "res://showcase/tests/inland_preview_test.gd" -- --early-check
+call :optional "Automatic lake renderer synthetic basin" "automatic_lake_render_test.gd"
+call :optional "Automatic lake renderer authored showcase" "automatic_lake_render_test.gd" -- --showcase
+call :optional "Published lake showcase travel and rendering" "published_lake_showcase_test.gd"
+call :optional "Published lake rendering and walking" "lake_render_test.gd"
+call :optional "Regional lake residency and travel" "lake_render_test.gd" -- --regional-lakes
+call :optional "Generated outlet rendering and reload" "outlet_integration_test.gd"
+call :optional "Regional outlet rendering and reload" "outlet_integration_test.gd" -- --regional-water
+call :optional "Authored lake outlet rendering and collision" "authored_outlet_test.gd"
+call :optional "Regional authored outlet and generated river" "authored_outlet_test.gd" -- --regional-channels --generated-river
 call :run "Rendered showcase smoke and rebuild" --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd"
 
 if /i "%MODE%"=="CORE" goto :complete_core
@@ -123,6 +143,11 @@ if /i "%MODE%"=="CORE" goto :complete_core
 echo.
 echo Running long rendered U0/U3/U4 benchmark and traversal scenarios.
 echo These cases can take tens of minutes, generate user:// reports/screenshots, and include high-memory workloads.
+call :run "Terrain shape acceptance and physics contacts" --headless --path "%DEMO%" --script "res://showcase/tests/terrain_shape_test.gd" -- --terrain-contacts --terrain-acceptance
+call :run "Terrain shader probe Forward+" --rendering-method forward_plus --path "%DEMO%" --script "res://showcase/tests/terrain_material_test.gd" -- --u3a-shader-probe "--shader-header=%~dp0modules\accretion\accretion_terrain_shader.h"
+call :run "Terrain shader probe Compatibility" --rendering-method gl_compatibility --path "%DEMO%" --script "res://showcase/tests/terrain_material_test.gd" -- --u3a-shader-probe "--shader-header=%~dp0modules\accretion\accretion_terrain_shader.h"
+call :run "U3 material benchmark with GPU timing" --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-u3-benchmark --accretion-u3-gpu
+call :optional "Long authored river and regional channel coverage" "authored_outlet_test.gd" -- --regional-channels --generated-river --long-rivers
 call :run "U0 three-view baseline" --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-u0-baseline
 call :run "U3 five-material comparison" --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-u3-benchmark
 call :run "U3 multi-location material comparison" --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-u3-views
@@ -142,7 +167,71 @@ call :run "Showcase long-ray edge stations" --headless --path "%DEMO%" --script 
 call :run "Long showcase channel compatibility" --headless --path "%DEMO%" --script "res://showcase/tests/channel_showcase_compatibility_test.gd" -- --long
 call :run "Ocean reference benchmark" --path "%DEMO%" --script "res://showcase/tests/ocean_reference_benchmark.gd"
 
+echo.
+echo Running representative collision regressions with GodotPhysics3D in an isolated demo copy.
+call :next_log
+set "RUN_NAME=Prepare isolated GodotPhysics3D project"
+set "STEP_START=0"
+for /f "usebackq delims=" %%S in (`%REPORT_TOOL% -Action Now`) do set "STEP_START=%%S"
+%REPORT_TOOL% -Action PreparePhysics -RunDir "%RUN_DIR%" -Demo "%DEMO%" -Log "%STEP_LOG%"
+set "RESULT=%ERRORLEVEL%"
+%REPORT_TOOL% -Action Record -RunDir "%RUN_DIR%" -Name "%RUN_NAME%" -Log "%STEP_LOG%" -ExitCode %RESULT% -StartMs %STEP_START%
+call :note_result
+if not "%RESULT%"=="0" goto :physics_cleanup
+set "ORIGINAL_DEMO=%DEMO%"
+set "DEMO=%RUN_DIR%\godot-physics-demo"
+set "ACCRETION_TEST_PHYSICS_BACKEND=GodotPhysics3D"
+call :run "Verify GodotPhysics3D backend" --headless --path "%DEMO%" --script "res://regression_physics_backend_check.gd"
+if errorlevel 1 goto :physics_cleanup
+call :run "GodotPhysics3D isolated long-ray fixture" --headless --path "%DEMO%" --script "res://showcase/tests/long_ray_regression.gd"
+call :run "GodotPhysics3D planet creation" --headless --path "%DEMO%" --script "res://showcase/tests/planet_creation_test.gd"
+call :run "GodotPhysics3D building-site collision" --headless --path "%DEMO%" --script "res://showcase/tests/building_site_test.gd"
+call :run "GodotPhysics3D terrain acceptance and contacts" --headless --path "%DEMO%" --script "res://showcase/tests/terrain_shape_test.gd" -- --terrain-contacts --terrain-acceptance
+call :run "GodotPhysics3D physical seam walk" --headless --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-seam-walk
+call :next_log
+set "RUN_NAME=Configure isolated Jolt Physics project"
+set "STEP_START=0"
+for /f "usebackq delims=" %%S in (`%REPORT_TOOL% -Action Now`) do set "STEP_START=%%S"
+%REPORT_TOOL% -Action ConfigurePhysics -RunDir "%RUN_DIR%" -Log "%STEP_LOG%" -Backend "Jolt Physics"
+set "RESULT=%ERRORLEVEL%"
+%REPORT_TOOL% -Action Record -RunDir "%RUN_DIR%" -Name "%RUN_NAME%" -Log "%STEP_LOG%" -ExitCode %RESULT% -StartMs %STEP_START%
+call :note_result
+if not "%RESULT%"=="0" goto :physics_cleanup
+set "ACCRETION_TEST_PHYSICS_BACKEND=Jolt Physics"
+call :run "Verify Jolt Physics backend" --headless --path "%DEMO%" --script "res://regression_physics_backend_check.gd"
+if errorlevel 1 goto :physics_cleanup
+call :run "Jolt Physics isolated long-ray fixture" --headless --path "%DEMO%" --script "res://showcase/tests/long_ray_regression.gd"
+call :run "Jolt Physics planet creation" --headless --path "%DEMO%" --script "res://showcase/tests/planet_creation_test.gd"
+call :run "Jolt Physics building-site collision" --headless --path "%DEMO%" --script "res://showcase/tests/building_site_test.gd"
+call :run "Jolt Physics terrain acceptance and contacts" --headless --path "%DEMO%" --script "res://showcase/tests/terrain_shape_test.gd" -- --terrain-contacts --terrain-acceptance
+call :run "Jolt Physics physical seam walk" --headless --path "%DEMO%" --script "res://showcase/tests/showcase_smoke_test.gd" -- --accretion-seam-walk
+:physics_cleanup
+set "ACCRETION_TEST_PHYSICS_BACKEND="
+if defined ORIGINAL_DEMO set "DEMO=%ORIGINAL_DEMO%"
+if not exist "%RUN_DIR%\godot-physics-demo\.regression-owned" goto :complete_full
+call :next_log
+set "RUN_NAME=Remove isolated GodotPhysics3D project"
+set "STEP_START=0"
+for /f "usebackq delims=" %%S in (`%REPORT_TOOL% -Action Now`) do set "STEP_START=%%S"
+%REPORT_TOOL% -Action CleanupPhysics -RunDir "%RUN_DIR%" -Log "%STEP_LOG%"
+set "RESULT=%ERRORLEVEL%"
+%REPORT_TOOL% -Action Record -RunDir "%RUN_DIR%" -Name "%RUN_NAME%" -Log "%STEP_LOG%" -ExitCode %RESULT% -StartMs %STEP_START%
+call :note_result
+
 goto :complete_full
+
+:optional
+set "OPTIONAL_NAME=%~1"
+set "OPTIONAL_FILE=%~2"
+shift
+shift
+if exist "%DEMO%\showcase\tests\%OPTIONAL_FILE%" (
+	call :run "%OPTIONAL_NAME%" --path "%DEMO%" --script "res://showcase/tests/%OPTIONAL_FILE%" %1 %2 %3 %4 %5
+) else (
+	echo SKIPPED: %OPTIONAL_NAME% ^(%OPTIONAL_FILE% is not in this demo checkout^).
+	%REPORT_TOOL% -Action Skip -RunDir "%RUN_DIR%" -Name "%OPTIONAL_NAME%" -Log "%DEMO%\showcase\tests\%OPTIONAL_FILE%"
+)
+exit /b 0
 
 :build
 set "RUN_NAME=%~1"
@@ -222,7 +311,9 @@ echo Usage: %~nx0 [/core^|/full] [/grass-low]
 echo.
 echo No argument or /full runs both precision native builds/tests, the double editor build,
 echo deterministic and rendered demo regressions, then the documented long U0/U3/U4
-echo benchmarks and extended streaming routes. This can take tens of minutes.
+echo benchmarks, backend checks and extended streaming routes. It runs R4096 geology in
+echo both precisions: this can take hours and require tens of GiB of RAM. The admission
+echo budget defaults to 65536 MiB; set ACCRETION_TEST_MEMORY_MB to override it.
 echo /core runs the same builds and core regressions but skips the long benchmark matrix.
 echo /grass-low explicitly selects the reduced grass rendering tier; the 60 FPS gate remains strict.
 echo Other performance workloads retain their reference settings and can still fail on slower hardware.
@@ -232,4 +323,5 @@ echo non-zero if any step failed. Only a failed double-precision editor build ab
 echo.
 echo Each run writes regression_reports\regression_report_YYYY-MM-DD_HH-mm-ss.md beside this
 echo script, plus per-step logs in regression_reports\YYYY-MM-DD_HH-mm-ss\.
+echo Water tests absent from the sibling demo checkout are reported as skipped.
 exit /b 0

@@ -1,7 +1,7 @@
 # Helper for build_and_regression_test.bat: records each validation step and
 # writes a timestamped Markdown summary report.
 param(
-	[Parameter(Mandatory = $true)][ValidateSet('Stamp', 'Now', 'Run', 'Record', 'Finalize')][string]$Action,
+	[Parameter(Mandatory = $true)][ValidateSet('Stamp', 'Now', 'Run', 'Record', 'Skip', 'PreparePhysics', 'ConfigurePhysics', 'CleanupPhysics', 'Finalize')][string]$Action,
 	[string]$RunDir,
 	[string]$Name,
 	[string]$Log,
@@ -13,7 +13,8 @@ param(
 	[string]$Mode,
 	[string]$Options,
 	[string]$Engine,
-	[string]$Demo
+	[string]$Demo,
+	[ValidateSet('GodotPhysics3D', 'Jolt Physics')][string]$Backend = 'GodotPhysics3D'
 )
 
 $ErrorActionPreference = 'Continue'
@@ -90,6 +91,93 @@ switch ($Action) {
 		Add-StepRecord $Name $Log $ExitCode $StartMs
 		exit 0
 	}
+	'Skip' {
+		Add-StepRecord $Name $Log ([int]::MinValue) (Get-NowMs)
+		exit 0
+	}
+	'PreparePhysics' {
+		$ErrorActionPreference = 'Stop'
+		$destination = Join-Path $RunDir 'godot-physics-demo'
+		try {
+			if (Test-Path -LiteralPath $destination) { throw "Temporary project already exists: $destination" }
+			if (Test-Path -LiteralPath (Join-Path $Demo 'override.cfg')) {
+				throw 'The demo has an override.cfg; refusing to discard its settings in the isolated physics project.'
+			}
+			New-Item -ItemType Directory -Path $destination -ErrorAction Stop | Out-Null
+			Set-Content -LiteralPath (Join-Path $destination '.regression-owned') -Value 'temporary physics project' -Encoding ASCII
+			foreach ($item in Get-ChildItem -LiteralPath $Demo -Force | Where-Object { $_.Name -ne '.git' }) {
+				if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Cannot safely copy reparse point: $($item.FullName)" }
+				if ($item.PSIsContainer -and @(Get-ChildItem -LiteralPath $item.FullName -Force -Recurse -Attributes ReparsePoint).Count -gt 0) {
+					throw "Cannot safely copy a directory containing reparse points: $($item.FullName)"
+				}
+				Copy-Item -LiteralPath $item.FullName -Destination $destination -Recurse -Force
+			}
+			Set-Content -LiteralPath (Join-Path $destination 'override.cfg') -Value "[physics]`n3d/physics_engine=`"GodotPhysics3D`"" -Encoding ASCII
+			$backendCheck = @'
+extends SceneTree
+
+func _initialize() -> void:
+	var setting := str(ProjectSettings.get_setting("physics/3d/physics_engine"))
+	var expected := OS.get_environment("ACCRETION_TEST_PHYSICS_BACKEND")
+	for property in ProjectSettings.get_property_list():
+		if property.name == "physics/3d/physics_engine" and setting == expected and \
+				expected in str(property.hint_string).split(","):
+			print(expected, " is configured and registered.")
+			quit(0)
+			return
+	push_error(expected + " is not configured and registered: " + setting)
+	quit(1)
+'@
+			Set-Content -LiteralPath (Join-Path $destination 'regression_physics_backend_check.gd') -Value $backendCheck -Encoding UTF8
+			"Isolated project created at $destination using GodotPhysics3D." | Set-Content -LiteralPath $Log -Encoding UTF8
+			exit 0
+		} catch {
+			"Unable to prepare isolated physics project: $_" | Set-Content -LiteralPath $Log -Encoding UTF8
+			Write-Host "Unable to prepare isolated physics project: $_"
+			exit 1
+		}
+	}
+	'ConfigurePhysics' {
+		$ErrorActionPreference = 'Stop'
+		$destination = Join-Path $RunDir 'godot-physics-demo'
+		try {
+			if (-not (Test-Path -LiteralPath (Join-Path $destination '.regression-owned') -PathType Leaf)) {
+				throw "Temporary project ownership marker is missing: $destination"
+			}
+			if ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+				throw "Temporary project is a reparse point: $destination"
+			}
+			Set-Content -LiteralPath (Join-Path $destination 'override.cfg') -Value "[physics]`n3d/physics_engine=`"$Backend`"" -Encoding ASCII
+			"Isolated project configured for $Backend." | Set-Content -LiteralPath $Log -Encoding UTF8
+			exit 0
+		} catch {
+			"Unable to configure isolated physics project: $_" | Set-Content -LiteralPath $Log -Encoding UTF8
+			Write-Host "Unable to configure isolated physics project: $_"
+			exit 1
+		}
+	}
+	'CleanupPhysics' {
+		$ErrorActionPreference = 'Stop'
+		$destination = Join-Path $RunDir 'godot-physics-demo'
+		try {
+			if (-not (Test-Path -LiteralPath (Join-Path $destination '.regression-owned') -PathType Leaf)) {
+				throw "Temporary project ownership marker is missing: $destination"
+			}
+			if ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+				throw "Temporary project is a reparse point: $destination"
+			}
+			if (@(Get-ChildItem -LiteralPath $destination -Force -Recurse -Attributes ReparsePoint).Count -gt 0) {
+				throw "Temporary project contains reparse points; remove it manually: $destination"
+			}
+			Remove-Item -LiteralPath $destination -Recurse -Force
+			"Removed isolated project $destination." | Set-Content -LiteralPath $Log -Encoding UTF8
+			exit 0
+		} catch {
+			"Unable to remove isolated physics project: $_" | Set-Content -LiteralPath $Log -Encoding UTF8
+			Write-Host "Unable to remove isolated physics project: $_"
+			exit 1
+		}
+	}
 	'Finalize' {
 		$stepsPath = Join-Path $RunDir 'steps.tsv'
 		$steps = @()
@@ -105,7 +193,8 @@ switch ($Action) {
 				}
 			}
 		}
-		$failed = @($steps | Where-Object { $_.Code -ne 0 })
+		$skipped = @($steps | Where-Object { $_.Code -eq [int]::MinValue })
+		$failed = @($steps | Where-Object { $_.Code -ne 0 -and $_.Code -ne [int]::MinValue })
 		$total = ($steps | Measure-Object -Property Seconds -Sum).Sum
 		if ($null -eq $total) { $total = 0 }
 		$overall = if ($ExitCode -eq 0) { 'PASSED' } else { 'FAILED' }
@@ -119,7 +208,7 @@ switch ($Action) {
 		$out.Add("- **Started:** $($started.ToString('yyyy-MM-dd HH:mm:ss'))")
 		$out.Add("- **Finished:** $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))")
 		$out.Add("- **Total step time:** $(Format-Duration $total)")
-		$out.Add("- **Steps:** $($steps.Count) run, $($steps.Count - $failed.Count) passed, $($failed.Count) failed")
+		$out.Add("- **Steps:** $($steps.Count - $skipped.Count) run, $($steps.Count - $failed.Count - $skipped.Count) passed, $($failed.Count) failed, $($skipped.Count) unavailable")
 		$out.Add("- **Machine:** $env:COMPUTERNAME; CPU $("$((Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1).Name)".Trim()); GPU $(((Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue).Name) -join ', ')")
 		$out.Add("- **Engine:** $Engine")
 		$out.Add("- **Demo:** $Demo")
@@ -143,11 +232,15 @@ switch ($Action) {
 			$lines = Get-LogLines $step.Log
 			$errors = @($lines | Where-Object { $_ -match '^\s*(ERROR|SCRIPT ERROR|USER ERROR):' }).Count
 			$warnings = @($lines | Where-Object { $_ -match '^\s*(WARNING|USER WARNING):' }).Count
-			$result = if ($step.Code -eq 0) { 'PASS' } else { "**FAIL ($($step.Code))**" }
+			$result = if ($step.Code -eq [int]::MinValue) { 'UNAVAILABLE' } elseif ($step.Code -eq 0) { 'PASS' } else { "**FAIL ($($step.Code))**" }
 			$out.Add("| $index | $($step.Name) | $result | $(Format-Duration $step.Seconds) | $errors | $warnings |")
 		}
 		$out.Add('')
 		$out.Add('Logged error and warning counts are informational; several passing tests intentionally exercise error paths.')
+		if ($skipped.Count -gt 0) {
+			$out.Add('')
+			$out.Add('Unavailable tests are not included in the pass count; their scripts are absent from this demo checkout.')
+		}
 
 		$unit = @()
 		foreach ($step in $steps) {

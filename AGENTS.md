@@ -16,6 +16,7 @@ From the directory: "D:\dev\github\godot"
 "D:\dev\github\godot\build_double.bat" builds the double precision editor, this is the primary target for the project.
 To fully qualify the build, both should be run, and all unit tests should pass.
 Any performance or feature tests should be run against a double precision build.
+You are always authorized to run these 2 batch scripts.
 
 ## Test Scripts
 These are various test and certification scripts built as part of the creation of this project.  Some may return useful output.
